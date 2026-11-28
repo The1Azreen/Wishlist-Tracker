@@ -4,12 +4,18 @@
 import { CONFIG } from './config.js';
 import {
   AVAILABILITY, CATEGORIES, CATEGORY_NAMES, PHYSICAL_PUBLISHERS, COLUMNS, CONDITIONS, OPEN_STATUSES, PRIORITIES, PRIORITY_RANK, STATUSES,
-  categoryOf, huntLinks, newItem, normalize, platformColor, safeUrl,
+  categoryOf, findSimilar, formatPriceLog, huntLinks, lowestSeen, newItem, normalize, parsePriceLog, parseRelease, platformColor,
+  releaseInfo, safeUrl,
 } from './schema.js';
 import { Store } from './store.js';
 import * as google from './google.js';
 import { createBackup } from './backup.js';
 import { markSeeded, seedPlan } from './seed.js';
+import {
+  MONTH_NAMES, MONTH_SHORT, countdown, fmtRelease, isUpcoming, localToday, outRecently, preorderOpen, preorderWindow, releaseKey,
+} from './releases.js';
+import { buildCalendar } from './calendar.js';
+import { parseCsv, toCsv } from './csv.js';
 
 const $ = (sel, el = document) => el.querySelector(sel);
 const $$ = (sel, el = document) => [...el.querySelectorAll(sel)];
@@ -23,6 +29,7 @@ const statusClass = (s) => `st-${String(s || 'Wanted').toLowerCase()}`;
 const PREFS_KEY = 'wishlist.prefs';
 const prefs = {
   category: 'All', status: 'open', priority: '', availability: '', group: 'year', sort: 'priority', view: 'cards', q: '',
+  mode: 'list', relTab: 'upcoming', // mode: 'list' (the wishlist) or 'releases' (the release calendar)
   currency: CONFIG.defaultCurrency,
   ...safeParse(localStorage.getItem(PREFS_KEY)),
 };
@@ -37,12 +44,40 @@ const store = new Store();
 const backup = createBackup({ getItems: () => store.items, toCsv: (items) => '﻿' + toCsv(items), onChange: () => renderSync() });
 
 // ---------------------------------------------------------------------------------------------
+// Release chips (the date logic itself is in js/releases.js)
+
+function soonChip(item) {
+  const r = releaseInfo(item);
+  if (outRecently(item, r)) return `<span class="chip out" title="Came out ${esc(fmtRelease(r))}">✨ Out now</span>`;
+  if (item.status === 'Dropped' || !isUpcoming(item, r)) return ''; // no countdown for something you've given up on
+  return `<span class="chip soon" title="Releases ${esc(fmtRelease(r))}">⏳ ${esc(countdown(r))}</span>`;
+}
+
+function preorderChip(item) {
+  const p = preorderWindow(item);
+  if (!p || p.days < -14) return ''; // a closed window stops mattering after two weeks
+  const when = esc(fmtRelease(p.r));
+  if (p.days < 0) return `<span class="chip closed" title="Preorders closed ${when}">Preorders closed</span>`;
+  const left = p.days === 0 ? 'last day' : `${p.days} day${p.days === 1 ? '' : 's'} left`;
+  return `<span class="chip closing${p.days <= 7 ? ' urgent' : ''}" title="Preorders close ${when}">⚠ Preorder: ${left}</span>`;
+}
+
+// What a group costs: the price paid, or the target price if not bought yet (Dropped left out).
+function costTotal(list) {
+  const rows = list.filter((i) => i.status !== 'Dropped')
+    .map((i) => ({ currency: i.currency, cost: i.paid_price !== '' ? i.paid_price : i.target_price }));
+  const s = sumByCurrency(rows, 'cost');
+  return s === '-' ? '' : s;
+}
+
+// ---------------------------------------------------------------------------------------------
 // Filtering, sorting, grouping
 
 function matchesSearch(item, q) {
   if (!q) return true;
   const hay = [item.name, item.series, item.maker, item.physical_publisher, item.format, item.edition, item.region, item.notes,
-    item.where, item.category, item.status, item.availability, availShort(item), item.release_year].join(' ').toLowerCase();
+    item.where, item.category, item.status, item.availability, availShort(item), item.release_year, item.release_date,
+    fmtRelease(releaseInfo(item))].join(' ').toLowerCase();
   return q.toLowerCase().split(/\s+/).every((w) => hay.includes(w));
 }
 
@@ -63,7 +98,10 @@ const byName = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true
 const emptyLast = (a, b, f) => (a === '' ? 1 : 0) - (b === '' ? 1 : 0) || f();
 const SORTS = {
   priority: (a, b) => (PRIORITY_RANK[a.priority] ?? 3) - (PRIORITY_RANK[b.priority] ?? 3) || byName(a, b),
-  year: (a, b) => emptyLast(a.release_year, b.release_year, () => (b.release_year || 0) - (a.release_year || 0)) || byName(a, b),
+  year: (a, b) => {
+    const [ka, kb] = [releaseKey(releaseInfo(a)), releaseKey(releaseInfo(b))];
+    return emptyLast(ka, kb, () => kb - ka) || byName(a, b);
+  },
   name: byName,
   added: (a, b) => (b.added || '').localeCompare(a.added || '') || (b.updated || '').localeCompare(a.updated || ''),
   price: (a, b) => emptyLast(a.target_price, b.target_price, () => (b.target_price || 0) - (a.target_price || 0)) || byName(a, b),
@@ -71,7 +109,7 @@ const SORTS = {
 
 const NONE = '\u0000'; // sorts "no value" groups last
 const GROUPS = {
-  year: { key: (i) => (i.release_year ? String(i.release_year) : NONE), label: (k) => (k === NONE ? 'Year unknown' : k),
+  year: { key: (i) => (releaseInfo(i) ? String(releaseInfo(i).y) : NONE), label: (k) => (k === NONE ? 'Year unknown' : k),
     order: (a, b) => (a === NONE) - (b === NONE) || Number(b) - Number(a) },
   category: { key: (i) => i.category || 'Other', label: (k) => k, ico: (k) => k,
     order: (a, b) => CATEGORY_NAMES.indexOf(a) - CATEGORY_NAMES.indexOf(b) },
@@ -104,6 +142,120 @@ function renderTabs() {
     <button class="button" role="tab" data-cat="${esc(cat)}" aria-selected="${prefs.category === cat}">
       ${cat === 'All' ? '' : `<img src="${icon(cat)}" alt="">`}${esc(cat)} <span class="n">${count(cat)}</span>
     </button>`).join('');
+  renderRelTabs();
+}
+
+// ---- Releases: Upcoming, one tab per year (split into months), and items with no date ----
+
+function releaseBuckets(items) {
+  const upcoming = [], none = [], years = new Map();
+  for (const it of items) {
+    const r = releaseInfo(it);
+    if (!r) { none.push(it); continue; }
+    if (isUpcoming(it, r)) upcoming.push(it);
+    if (!years.has(r.y)) years.set(r.y, []);
+    years.get(r.y).push(it);
+  }
+  return { upcoming, none, years };
+}
+
+// The tab to show: the remembered one if it still has a place, else Upcoming.
+function currentRelTab(b) {
+  const t = String(prefs.relTab);
+  return t === 'upcoming' || (t === 'none' && b.none.length) || b.years.has(Number(t)) ? t : 'upcoming';
+}
+
+function renderRelTabs() {
+  const on = prefs.mode === 'releases';
+  $('#rel-tabs').hidden = !on;
+  for (const el of $$('[data-list-only]')) el.hidden = on;
+  if (!on) return;
+  const visible = visibleItems();
+  const b = releaseBuckets(visible);
+  const cur = currentRelTab(b);
+  const closing = visible.filter(preorderOpen).length;
+  const thisYear = localToday().y;
+  const tab = (id, label, n, extra = '') => `
+    <button class="button${extra}" role="tab" data-rel="${esc(id)}" aria-selected="${cur === String(id)}">${label} <span class="n">${n}</span></button>`;
+  const warn = closing ? ` <span class="warn" title="${closing} preorder window${closing === 1 ? '' : 's'} still open">⚠${closing}</span>` : '';
+  $('#rel-tabs').innerHTML = tab('upcoming', `⏳ Upcoming${warn}`, b.upcoming.length)
+    + [...b.years.keys()].sort((x, y) => y - x)
+      .map((y) => tab(y, String(y), b.years.get(y).length, y > thisYear ? ' future' : '')).join('')
+    + (b.none.length ? tab('none', 'No date', b.none.length) : '');
+}
+
+const byRelease = (a, b) => releaseKey(releaseInfo(a)) - releaseKey(releaseInfo(b)) || byName(a, b);
+
+function groupBody(list) {
+  return prefs.view === 'list' ? listHtml(list) : `<div class="cards">${list.map(cardHtml).join('')}</div>`;
+}
+
+function renderReleases(host, items) {
+  const b = releaseBuckets(items);
+  const tab = currentRelTab(b);
+  const windows = (groups) => groups.map(([id, title, list, order = byRelease]) =>
+    windowHtml(title, 'calendar', groupBody(list.sort(order)), list.length, id, costTotal(list))).join('');
+
+  if (tab === 'none') {
+    host.innerHTML = windows([['rel-none', 'No release date', b.none]])
+      + '<p class="hint rel-hint">Edit an item and fill in <b>Release date</b> (a day, a month or a year) to put it on the calendar.</p>';
+    return;
+  }
+
+  if (tab === 'upcoming') {
+    // First what needs doing now: preorder windows about to close, then releases you haven't bought.
+    const closing = items.filter(preorderOpen);
+    const recent = items.filter((i) => outRecently(i));
+    const head = [];
+    if (closing.length) {
+      head.push(['rel-closing', '⚠ Preorders closing', closing,
+        (x, y) => preorderWindow(x).days - preorderWindow(y).days || byName(x, y)]);
+    }
+    if (recent.length) head.push(['rel-out', '✨ Out now', recent]);
+    if (!b.upcoming.length && !head.length) {
+      host.innerHTML = windowHtml('Nothing coming up', 'calendar', `<div class="empty">
+        <p>No upcoming releases${prefs.category !== 'All' ? ` in ${esc(prefs.category)}` : ''}.</p>
+        <p class="hint">Give an item a release date in the future (a month like 2027-03 or a day like 2027-03-14) to see it here, with a countdown.</p>
+      </div>`);
+      return;
+    }
+    // One window per month, soonest first; "month not known yet" after that year's months.
+    const months = new Map();
+    for (const it of b.upcoming) {
+      const r = releaseInfo(it);
+      const k = r.m ? r.y * 100 + r.m : r.y * 100 + 13;
+      if (!months.has(k)) months.set(k, []);
+      months.get(k).push(it);
+    }
+    const total = costTotal(b.upcoming);
+    const summary = `<div class="rel-total"><span>${b.upcoming.length ? `${b.upcoming.length} upcoming release${b.upcoming.length === 1 ? '' : 's'}${
+      total ? ` · <b title="Price paid, or target price if not bought yet">${esc(total)}</b>` : ''}` : ''}</span>
+      <button class="button small" data-act="export-ics" title="Release days and preorder deadlines as a calendar file">📅 Add to calendar</button></div>`;
+    host.innerHTML = windows(head) + summary + windows([...months.keys()].sort((x, y) => x - y).map((k) => {
+      const y = Math.floor(k / 100), m = k % 100;
+      return [`rel-${k}`, m === 13 ? `${y} · month TBA` : `${MONTH_NAMES[m - 1]} ${y}`, months.get(k)];
+    }));
+    return;
+  }
+
+  // A year: a strip of its twelve months (jump to one), then a window per month that has items.
+  const year = Number(tab);
+  const months = new Map();
+  for (const it of b.years.get(year)) {
+    const m = releaseInfo(it).m || 13;
+    if (!months.has(m)) months.set(m, []);
+    months.get(m).push(it);
+  }
+  const t = localToday();
+  const strip = `<nav class="month-strip" aria-label="Months of ${year}">${MONTH_SHORT.map((name, i) => {
+    const n = months.get(i + 1)?.length || 0;
+    const now = year === t.y && i + 1 === t.m ? ' now' : '';
+    return `<button class="month${n ? '' : ' empty'}${now}" ${n ? `data-jump="rel-${year}-${i + 1}"` : 'disabled'}
+      title="${esc(MONTH_NAMES[i])} ${year}: ${n} item${n === 1 ? '' : 's'}"><span>${esc(name)}</span><b>${n || '·'}</b></button>`;
+  }).join('')}${months.has(13) ? `<button class="month tba" data-jump="rel-${year}-13" title="Month not known">
+      <span>TBA</span><b>${months.get(13).length}</b></button>` : ''}</nav>`;
+  host.innerHTML = strip + windows([...months.keys()].sort((x, y) => x - y).map((m) =>
+    [`rel-${year}-${m}`, m === 13 ? `${year} · month TBA` : `${MONTH_NAMES[m - 1]} ${year}`, months.get(m)]));
 }
 
 function renderGroups() {
@@ -118,6 +270,7 @@ function renderGroups() {
     return;
   }
   const items = visibleItems().sort(SORTS[prefs.sort] || SORTS.priority);
+  host.classList.toggle('flow', prefs.view !== 'list');
   if (!items.length) {
     host.innerHTML = windowHtml('No matches', 'folder', `
       <div class="empty">
@@ -126,6 +279,7 @@ function renderGroups() {
       </div>`);
     return;
   }
+  if (prefs.mode === 'releases') { renderReleases(host, items); return; }
   const g = GROUPS[prefs.group] || GROUPS.year;
   const groups = new Map();
   for (const it of items) {
@@ -133,18 +287,19 @@ function renderGroups() {
     if (!groups.has(k)) groups.set(k, []);
     groups.get(k).push(it);
   }
-  host.classList.toggle('flow', prefs.view !== 'list');
   host.innerHTML = [...groups.keys()].sort(g.order).map((k) => {
     const list = groups.get(k);
-    const body = prefs.view === 'list' ? listHtml(list) : `<div class="cards">${list.map(cardHtml).join('')}</div>`;
-    return windowHtml(g.label(k), g.ico ? g.ico(k) : 'folder', body, list.length);
+    return windowHtml(g.label(k), g.ico ? g.ico(k) : 'folder', groupBody(list), list.length);
   }).join('');
 }
 
-function windowHtml(title, ico, body, count) {
-  return `<section${count ? ` style="--n:${Math.min(count, 4)}"` : ''}><div class="window">
+function windowHtml(title, ico, body, count, id, note) {
+  // --n sets a window's width in the card flow; a price in a one-item window's title needs more room.
+  const n = count ? Math.min(count, 4) + (note && count === 1 ? 0.6 : 0) : 0;
+  return `<section${id ? ` id="${esc(id)}"` : ''}${n ? ` style="--n:${n}"` : ''}><div class="window">
     <div class="title" data-ico="${esc(ico)}"><span>${esc(title)}${count != null
-      ? `<span class="count">· ${count} item${count === 1 ? '' : 's'}</span>` : ''}</span></div>
+      ? `<span class="count">· ${count} item${count === 1 ? '' : 's'}</span>` : ''}${note
+      ? `<span class="count" title="Price paid, or target price if not bought yet">· ${esc(note)}</span>` : ''}</span></div>
     <div class="content group-content">${body}</div>
   </div></section>`;
 }
@@ -181,6 +336,19 @@ function priceHtml(item) {
   return '';
 }
 
+// "📉 Seen from S$45": the cheapest logged price, while you're still after it. Marked as a deal when
+// it's at or under your target price.
+function seenHtml(item) {
+  if (!OPEN_STATUSES.has(item.status)) return '';
+  const low = lowestSeen(item, prefs.currency || CONFIG.defaultCurrency);
+  if (!low) return '';
+  const deal = item.target_price !== '' && low.price <= item.target_price
+    && low.currency === (item.currency || prefs.currency || CONFIG.defaultCurrency || '').toUpperCase();
+  const title = `Lowest of ${low.count} price${low.count === 1 ? '' : 's'} logged${low.where ? `: ${low.where}` : ''}${
+    low.date ? `, ${fmtRelease(parseRelease(low.date))}` : ''}${deal ? '. At or under your target price!' : ''}`;
+  return `<span class="seen${deal ? ' deal' : ''}" title="${esc(title)}">📉 Seen from ${esc(money(low.price, low.currency))}${deal ? ' ✓' : ''}</span>`;
+}
+
 function huntHtml(item) {
   const links = huntLinks(item).map(([label, url]) =>
     `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(label)} ↗</a>`);
@@ -192,7 +360,7 @@ function huntHtml(item) {
 function cardHtml(item) {
   const img = safeUrl(item.image);
   const sub = [item.maker, item.edition, item.region].filter(Boolean).map(esc).join(' · ');
-  const sub2 = [item.series, item.release_year, item.condition].filter(Boolean).map(esc).join(' · ');
+  const sub2 = [item.series, fmtRelease(releaseInfo(item)), item.condition].filter(Boolean).map(esc).join(' · ');
   return `
   <article class="card ${statusClass(item.status)}" data-id="${esc(item.id)}">
     <div class="card-art" data-act="edit" title="Edit">
@@ -205,10 +373,13 @@ function cardHtml(item) {
       ${sub2 ? `<div class="sub2">${sub2}</div>` : ''}
       ${item.physical_publisher ? `<div class="sub2" title="Physical release by">💿 ${esc(item.physical_publisher)}</div>` : ''}
       ${item.where ? `<div class="sub2" title="Where to find it">📍 ${esc(item.where)}</div>` : ''}
+      ${seenHtml(item) ? `<div class="sub2">${seenHtml(item)}</div>` : ''}
       <div class="row">
         <span class="chip status" title="${esc(STATUSES.find((s) => s.id === item.status)?.hint || '')}">${esc(item.status)}</span>
         ${fmtChip(item)}
         ${availChip(item)}
+        ${soonChip(item)}
+        ${preorderChip(item)}
         ${stars(item.priority)}
         <span class="price">${priceHtml(item)}</span>
       </div>
@@ -223,17 +394,17 @@ function cardHtml(item) {
 
 function listHtml(list) {
   return `<div class="list-wrap"><table class="list">
-    <thead><tr><th>Name</th><th>Platform / format</th><th>Year</th><th>Status</th><th>Priority</th><th>Price</th><th></th></tr></thead>
+    <thead><tr><th>Name</th><th>Platform / format</th><th>Release</th><th>Status</th><th>Priority</th><th>Price</th><th></th></tr></thead>
     <tbody>${list.map((item) => `
       <tr class="${statusClass(item.status)}" data-id="${esc(item.id)}">
         <td class="name"><img class="ico" src="${icon(item.category)}" alt="${esc(item.category)}"> ${esc(item.name)}
           ${item.maker || item.edition ? `<small>${[item.maker, item.edition].filter(Boolean).map(esc).join(' · ')}</small>` : ''}
           ${item.physical_publisher ? `<small title="Physical release by">💿 ${esc(item.physical_publisher)}</small>` : ''}</td>
         <td>${fmtChip(item)} ${availChip(item)}</td>
-        <td>${esc(item.release_year)}</td>
+        <td class="rel">${esc(fmtRelease(releaseInfo(item)))} ${soonChip(item)} ${preorderChip(item)}</td>
         <td><span class="chip status">${esc(item.status)}</span></td>
         <td>${stars(item.priority)}</td>
-        <td>${priceHtml(item)}</td>
+        <td class="price-cell">${priceHtml(item)}${seenHtml(item) ? `<small>${seenHtml(item)}</small>` : ''}</td>
         <td class="actions">
           <button class="button small" data-act="edit">Edit</button>
           ${item.status !== 'Owned' ? '<button class="button small" data-act="owned" title="Mark as owned">✓</button>' : ''}
@@ -266,7 +437,26 @@ function renderStats() {
     <dt>Still to buy</dt><dd>${esc(sumByCurrency(open.filter((i) => i.status !== 'Ordered'), 'target_price'))}</dd>
     <dt>Spent</dt><dd>${esc(sumByCurrency(owned.concat(all.filter((i) => i.status === 'Ordered')), 'paid_price'))}</dd>
     <dt>Got this year</dt><dd>${owned.filter((i) => (i.acquired || '').startsWith(year)).length}</dd>
-  </dl>`;
+    <dt><button class="linkish" data-act="show-upcoming" title="Open the release calendar">Coming up</button></dt>
+    <dd>${open.filter((i) => isUpcoming(i)).length}</dd>
+    <dt><button class="linkish" data-act="show-upcoming" title="Limited runs you can still order">Preorders closing</button></dt>
+    <dd>${all.filter(preorderOpen).length}</dd>
+  </dl>${nextUpHtml(open)}`;
+}
+
+// The next release and the nearest preorder deadline; click a name to open the item.
+function nextUpHtml(open) {
+  const soonest = (list, key) => list.reduce((best, i) => (best && key(best) <= key(i) ? best : i), null);
+  const next = soonest(open.filter((i) => isUpcoming(i)), (i) => releaseKey(releaseInfo(i)));
+  const order = soonest(store.items.filter(preorderOpen), (i) => preorderWindow(i).days);
+  const line = (label, item, when) => `<p data-id="${esc(item.id)}"><span class="muted">${label}</span>
+    <button class="linkish" data-act="edit" title="Open ${esc(item.name)}">${esc(item.name)}</button>
+    <span class="when">${esc(when)}</span></p>`;
+  if (!next && !order) return '';
+  return `<div class="next-up">
+    ${next ? line('Next release', next, `${fmtRelease(releaseInfo(next))} · ${countdown(releaseInfo(next))}`) : ''}
+    ${order ? line('Order by', order, (({ r, days }) => `${fmtRelease(r)} · ${days === 0 ? 'last day' : `${days} day${days === 1 ? '' : 's'} left`}`)(preorderWindow(order))) : ''}
+  </div>`;
 }
 
 function renderSeries() {
@@ -313,6 +503,7 @@ function renderSync() {
   html += `<div class="btn-row">
     <button class="button small" data-act="export-json">Export JSON</button>
     <button class="button small" data-act="export-csv">Export CSV</button>
+    <button class="button small" data-act="export-ics" title="Release days and preorder deadlines, for Google Calendar or your phone">📅 Calendar</button>
     <button class="button small" data-act="import">Import…</button>
   </div>`;
   $('#sync-panel').innerHTML = html;
@@ -442,23 +633,99 @@ function openEditor(item = null, defaults = {}) {
     if (el.type === 'radio') el.checked = el.value === (CATEGORIES[data.category] ? data.category : 'Other');
     else el.value = data[el.name] ?? '';
   }
+  // One field for the release: the date when there is one, else the year.
+  form.elements.release_date.value = data.release_date || data.release_year || '';
+  form.elements.release_date.setCustomValidity('');
   fillDatalist('dl-series', store.items.map((i) => i.series).sort());
   // Suggest each name already used on its own, as well as the common ones.
   const usedPhysical = store.items.flatMap((i) => (i.physical_publisher || '').split(',').map((s) => s.trim()));
   fillDatalist('dl-physical', [...usedPhysical.sort(), ...PHYSICAL_PUBLISHERS]);
   applyCategory(form.elements.category.value);
   updatePreview();
+  priceLog = parsePriceLog(data.price_log);
+  Object.assign($('#pl-date'), { value: today() });
+  $('#pl-price').value = $('#pl-where').value = '';
+  renderPriceLog();
+  updateDuplicates();
   dialog.showModal();
   form.elements.name.focus();
 }
 
+// ---- "Already on your list?" ----
+
+function updateDuplicates() {
+  const draft = { id: editing?.id, name: form.elements.name.value, format: form.elements.format.value,
+    category: form.elements.category.value };
+  const { same, other } = findSimilar(store.items, draft);
+  const box = $('#dup-warn');
+  const desc = (i) => [i.format, i.edition, i.status].filter(Boolean).map(esc).join(' · ');
+  const parts = [];
+  if (same.length) {
+    parts.push(`<p class="dup-same">⚠ Already on your list: ${same.map((i) => `<b>${esc(i.name)}</b>${desc(i) ? ` (${desc(i)})` : ''}
+      <button type="button" class="button small" data-dup="${esc(i.id)}">Open that one</button>`).join(' ')}</p>`);
+  }
+  if (other.length) {
+    parts.push(`<p class="dup-other">Also on your list as: ${other.map((i) =>
+      `<button type="button" class="linkish" data-dup="${esc(i.id)}">${[i.category !== draft.category ? i.category : '', desc(i)]
+        .filter(Boolean).join(' · ') || esc(i.name)}</button>`).join(', ')}</p>`);
+  }
+  box.innerHTML = parts.join('');
+  box.hidden = !parts.length;
+}
+$('#dup-warn').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-dup]');
+  const item = b && store.get(b.dataset.dup);
+  if (item) { dialog.close(); openEditor(item); }
+});
+for (const n of ['name', 'format']) form.elements[n].addEventListener('input', updateDuplicates);
+
+// ---- Price log ----
+
+let priceLog = [];
+function renderPriceLog() {
+  const cur = (form.elements.currency.value || prefs.currency || CONFIG.defaultCurrency || '').toUpperCase();
+  const low = priceLog.length ? Math.min(...priceLog.filter((e) => !e.currency || e.currency === cur).map((e) => e.price)) : null;
+  $('#pl-list').innerHTML = priceLog.length ? priceLog.map((e, i) => `
+    <li${e.price === low ? ' class="low" title="Lowest seen"' : ''}>
+      <span class="pl-date">${esc(e.date ? fmtRelease(parseRelease(e.date)) : 'No date')}</span>
+      <b>${esc(money(e.price, e.currency || cur))}</b>
+      <span class="pl-where">${esc(e.where)}</span>
+      <button type="button" class="button small" data-pl-del="${i}" title="Remove this price" aria-label="Remove">×</button>
+    </li>`).join('') : '<li class="hint">Nothing logged yet.</li>';
+  form.elements.price_log.value = formatPriceLog(priceLog);
+}
+function addPrice() {
+  const price = parseFloat($('#pl-price').value);
+  if (!Number.isFinite(price) || price < 0) { $('#pl-price').focus(); return; }
+  priceLog.push({ date: $('#pl-date').value, price, currency: (form.elements.currency.value || '').toUpperCase(),
+    where: $('#pl-where').value.replace(/\s*\|\s*/g, ' / ').trim() });
+  priceLog = parsePriceLog(formatPriceLog(priceLog)); // re-sorted, newest first
+  $('#pl-price').value = $('#pl-where').value = '';
+  renderPriceLog();
+  $('#pl-price').focus();
+}
+$('#pl-add').addEventListener('click', addPrice);
+for (const id of ['pl-price', 'pl-where', 'pl-date']) {
+  // Enter adds the price instead of saving the whole item.
+  $(`#${id}`).addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); addPrice(); } });
+}
+$('#pl-list').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-pl-del]');
+  if (b) { priceLog.splice(Number(b.dataset.plDel), 1); renderPriceLog(); }
+});
+
 form.addEventListener('change', (e) => {
-  if (e.target.name === 'category') applyCategory(e.target.value);
+  if (e.target.name === 'category') { applyCategory(e.target.value); updateDuplicates(); }
+  if (e.target.name === 'currency') renderPriceLog();
   if (e.target.name === 'status' && e.target.value === 'Owned' && !form.elements.acquired.value) {
     form.elements.acquired.value = today();
   }
 });
 form.elements.image.addEventListener('input', updatePreview);
+form.elements.release_date.addEventListener('input', (e) => {
+  const v = e.target.value.trim();
+  e.target.setCustomValidity(!v || parseRelease(v) ? '' : 'Use a day, a month or a year, e.g. 2027-03-14, 2027-03, Mar 2027 or 2027');
+});
 $('#image-preview img').addEventListener('error', () => { $('#image-preview').hidden = true; });
 
 form.addEventListener('submit', async (e) => {
@@ -466,6 +733,7 @@ form.addEventListener('submit', async (e) => {
   if (!form.reportValidity()) return;
   const data = Object.fromEntries(new FormData(form));
   data.currency = (data.currency || '').toUpperCase();
+  data.release_year = ''; // normalize() takes the year from release_date (a year alone moves back here)
   // The region field is hidden for some categories but keeps its value; that's fine (it's harmless).
   const item = normalize({ ...(editing || {}), ...data, id: editing?.id || newItem().id });
   if (!item.added) item.added = today();
@@ -517,31 +785,14 @@ function download(name, text, type) {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
-const csvCell = (v) => (/[",\n\r]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : String(v));
-function toCsv(items) {
-  return [COLUMNS, ...items.map((it) => COLUMNS.map((c) => it[c] ?? ''))].map((r) => r.map(csvCell).join(',')).join('\r\n');
-}
-
-function parseCsv(text) {
-  const rows = [];
-  let row = [], cell = '', quoted = false;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (quoted) {
-      if (ch === '"' && text[i + 1] === '"') { cell += '"'; i++; }
-      else if (ch === '"') quoted = false;
-      else cell += ch;
-    } else if (ch === '"') quoted = true;
-    else if (ch === ',') { row.push(cell); cell = ''; }
-    else if (ch === '\n' || ch === '\r') {
-      if (ch === '\r' && text[i + 1] === '\n') i++;
-      row.push(cell); rows.push(row); row = []; cell = '';
-    } else cell += ch;
+function exportCalendar() {
+  const cal = buildCalendar(store.items, prefs.currency || CONFIG.defaultCurrency);
+  if (!cal) {
+    toast('Nothing to add yet: no upcoming release months or days, and no open preorder windows.', { error: true });
+    return;
   }
-  if (cell !== '' || row.length) { row.push(cell); rows.push(row); }
-  const [header = [], ...body] = rows.filter((r) => r.some((c) => c.trim() !== ''));
-  const keys = header.map((h) => h.trim().replace(/^﻿/, ''));
-  return body.map((r) => Object.fromEntries(keys.map((k, i) => [k, r[i] ?? ''])));
+  download(`wishlist-calendar-${today()}.ics`, cal.text, 'text/calendar');
+  toast(`Saved ${cal.count} event${cal.count === 1 ? '' : 's'}. Open the file, or import it in Google Calendar (Settings → Import). Importing a newer file again updates them.`, { ms: 9000 });
 }
 
 async function importFile(file) {
@@ -589,7 +840,13 @@ const actions = {
   },
   'export-json': () => download(`wishlist-${today()}.json`, JSON.stringify(store.items, null, 2), 'application/json'),
   'export-csv': () => download(`wishlist-${today()}.csv`, '﻿' + toCsv(store.items), 'text/csv'),
+  'export-ics': exportCalendar,
   import: () => $('#import-file').click(),
+  'show-upcoming': () => {
+    Object.assign(prefs, { mode: 'releases', relTab: 'upcoming' });
+    syncControls(); savePrefs(); render();
+    $('#groups').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  },
   'restore-backup': () => attempt(async () => {
     const items = (await backup.readItems()).filter((r) => r && String(r.name || '').trim());
     if (!items.length || !confirm(`Restore ${items.length} item${items.length === 1 ? '' : 's'} from backups/wishlist.json?`)) return;
@@ -610,6 +867,12 @@ document.addEventListener('click', (e) => {
   }
   const tab = e.target.closest('[data-cat]');
   if (tab) { prefs.category = tab.dataset.cat; savePrefs(); render(); return; }
+  const mode = e.target.closest('[data-mode]');
+  if (mode) { prefs.mode = mode.dataset.mode; syncControls(); savePrefs(); render(); return; }
+  const rel = e.target.closest('[data-rel]');
+  if (rel) { prefs.relTab = rel.dataset.rel; savePrefs(); renderTabs(); renderGroups(); return; }
+  const jump = e.target.closest('[data-jump]');
+  if (jump) { document.getElementById(jump.dataset.jump)?.scrollIntoView({ behavior: 'smooth', block: 'start' }); return; }
   const view = e.target.closest('[data-view]');
   if (view) { prefs.view = view.dataset.view; syncControls(); savePrefs(); renderGroups(); return; }
   const series = e.target.closest('[data-series]');
@@ -681,6 +944,7 @@ function syncControls() {
   $('#group').value = prefs.group;
   $('#sort').value = prefs.sort;
   for (const b of $$('[data-view]')) b.setAttribute('aria-pressed', String(b.dataset.view === prefs.view));
+  for (const b of $$('[data-mode]')) b.setAttribute('aria-pressed', String(b.dataset.mode === prefs.mode));
 }
 
 function tickClock() {

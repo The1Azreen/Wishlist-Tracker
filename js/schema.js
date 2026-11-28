@@ -4,7 +4,7 @@
 
 export const COLUMNS = [
   'id', 'name', 'category', 'series', 'maker', 'physical_publisher', 'format', 'edition', 'region', 'availability', 'release_year',
-  'status', 'priority', 'condition', 'target_price', 'paid_price', 'currency',
+  'release_date', 'preorder_closes', 'status', 'priority', 'condition', 'target_price', 'paid_price', 'currency', 'price_log',
   'where', 'link', 'image', 'notes', 'added', 'acquired', 'updated',
 ];
 
@@ -157,8 +157,8 @@ export function newItem(fields = {}) {
   const today = new Date().toISOString().slice(0, 10);
   return {
     id: newId(), name: '', category: 'Game', series: '', maker: '', physical_publisher: '', format: '', edition: '', region: '',
-    availability: '', release_year: '', status: 'Wanted', priority: 'Medium', condition: '', target_price: '', paid_price: '',
-    currency: '', where: '', link: '', image: '', notes: '', added: today, acquired: '',
+    availability: '', release_year: '', release_date: '', preorder_closes: '', status: 'Wanted', priority: 'Medium', condition: '', target_price: '', paid_price: '',
+    currency: '', price_log: '', where: '', link: '', image: '', notes: '', added: today, acquired: '',
     updated: new Date().toISOString(),
     ...fields,
   };
@@ -184,7 +184,126 @@ export function normalize(raw) {
   }
   if (!item.id) item.id = newId();
   if (!item.status) item.status = 'Wanted';
+  // release_date holds a month or a day ("2027-03", "2027-03-14"); a year alone lives in
+  // release_year. Dates typed by hand in the Sheet ("14/03/2027", "Mar 2027") are tidied up.
+  if (item.release_date) {
+    const r = parseRelease(item.release_date);
+    if (r) {
+      item.release_year = r.y;
+      item.release_date = r.precision === 'year' ? '' : releaseIso(r);
+    }
+  }
+  // The last day to order a limited run (Limited Run Games and the like): a full date.
+  if (item.preorder_closes) {
+    const r = parseRelease(item.preorder_closes);
+    if (r?.precision === 'day') item.preorder_closes = releaseIso(r);
+  }
   return item;
+}
+
+// ---- Release dates ----
+
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+const monthOf = (s) => MONTHS.indexOf(String(s).slice(0, 3).toLowerCase()) + 1; // 0 = not a month
+
+function makeRelease(y, m = 0, d = 0) {
+  y = Number(y); m = Number(m); d = Number(d);
+  if (!(y >= 1900 && y <= 2200) || m < 0 || m > 12) return null;
+  if (d) {
+    if (!m || d > new Date(Date.UTC(y, m, 0)).getUTCDate()) return null;
+    return { y, m, d, precision: 'day' };
+  }
+  return m ? { y, m, d: 0, precision: 'month' } : { y, m: 0, d: 0, precision: 'year' };
+}
+
+// "2027", "2027-03", "2027-03-14", "2027/3/14", "14/03/2027", "Mar 2027", "14 March 2027",
+// "March 14, 2027" → { y, m, d, precision } (m and d are 0 when unknown), or null.
+export function parseRelease(value) {
+  const s = String(value ?? '').trim().replace(/\s+/g, ' ');
+  if (!s) return null;
+  let x;
+  if ((x = s.match(/^(\d{4})(?:[-/.](\d{1,2})(?:[-/.](\d{1,2}))?)?$/))) return makeRelease(x[1], x[2] || 0, x[3] || 0);
+  if ((x = s.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$/))) {
+    // Day first (14/03/2027), unless that can't be right (3/14/2027 is clearly month first).
+    let [a, b] = [Number(x[1]), Number(x[2])]; // becomes a = month, b = day
+    if (b <= 12) [a, b] = [b, a];
+    return makeRelease(x[3], a, b);
+  }
+  if ((x = s.match(/^(\d{1,2})(?:st|nd|rd|th)? ([a-z]+)\.?,? (\d{4})$/i)) && monthOf(x[2])) return makeRelease(x[3], monthOf(x[2]), x[1]);
+  if ((x = s.match(/^([a-z]+)\.? (\d{1,2})(?:st|nd|rd|th)?,? (\d{4})$/i)) && monthOf(x[1])) return makeRelease(x[3], monthOf(x[1]), x[2]);
+  if ((x = s.match(/^([a-z]+)\.?,? (\d{4})$/i)) && monthOf(x[1])) return makeRelease(x[2], monthOf(x[1]));
+  return null;
+}
+
+const pad = (n) => String(n).padStart(2, '0');
+export function releaseIso(r) {
+  return r.precision === 'day' ? `${r.y}-${pad(r.m)}-${pad(r.d)}` : r.precision === 'month' ? `${r.y}-${pad(r.m)}` : String(r.y);
+}
+
+// What's known about when an item comes out: the full date if there is one, else just the year.
+export function releaseInfo(item) {
+  return parseRelease(item.release_date) || (item.release_year ? makeRelease(item.release_year) : null);
+}
+
+// ---- Duplicates ----
+
+// Names compared without case, accents, spaces or punctuation ("Persona 3: FES" = "persona 3 fes").
+// Japanese and Chinese characters are kept.
+export const nameKey = (s) => String(s ?? '').toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '')
+  .replace(/[^a-z0-9぀-ヿ㐀-鿿가-힯ᄀ-ᇿ]+/g, '').normalize('NFC'); // ペ stays ペ
+
+// Items already on the list with the same name: `same` = same category and platform/format (or one
+// of them blank), so most likely a duplicate; `other` = the same name in another format or category.
+export function findSimilar(items, draft) {
+  const key = nameKey(draft.name);
+  const same = [], other = [];
+  if (key.length < 2) return { same, other };
+  const fmt = nameKey(draft.format);
+  for (const it of items) {
+    if (it.id === draft.id || nameKey(it.name) !== key) continue;
+    const f = nameKey(it.format);
+    (it.category === draft.category && (!fmt || !f || f === fmt) ? same : other).push(it);
+  }
+  return { same, other };
+}
+
+// ---- Price log ----
+// Prices you've seen an item go for, one per line in the price_log column, so it reads well in the
+// Sheet too:  2026-11-12 | SGD 45 | Carousell, used complete
+
+export function parsePriceLog(text) {
+  const out = [];
+  for (const line of String(text ?? '').split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const [rawDate = '', rawPrice = '', ...rest] = line.split('|').map((s) => s.trim());
+    const m = rawPrice.match(/^([A-Za-z]{3})?\s*([\d,]*\.?\d+)\s*([A-Za-z]{3})?$/);
+    if (!m) continue; // not a sighting we can read; the Sheet keeps it, the app ignores it
+    const d = parseRelease(rawDate);
+    out.push({
+      date: d?.precision === 'day' ? releaseIso(d) : '',
+      price: Number(m[2].replace(/,/g, '')),
+      currency: (m[1] || m[3] || '').toUpperCase(),
+      where: rest.join(' | '),
+    });
+  }
+  return out.sort((a, b) => b.date.localeCompare(a.date)); // newest first
+}
+
+export function formatPriceLog(entries) {
+  return entries.map((e) => [e.date || '', [e.currency, e.price].filter((x) => x !== '' && x != null).join(' '), e.where || '']
+    .join(' | ').replace(/( \| )+$/, '')).join('\n');
+}
+
+// The cheapest sighting in the item's own currency (a sighting without one counts as that
+// currency); if every sighting is in another currency, the cheapest of those.
+export function lowestSeen(item, fallbackCurrency = '') {
+  const log = parsePriceLog(item.price_log);
+  if (!log.length) return null;
+  const cur = (item.currency || fallbackCurrency || '').toUpperCase();
+  const mine = log.filter((e) => !e.currency || e.currency === cur);
+  const pool = mine.length ? mine : log.filter((e) => e.currency === log[0].currency);
+  const best = pool.reduce((a, b) => (b.price < a.price ? b : a));
+  return { ...best, currency: best.currency || cur, count: log.length };
 }
 
 // Only http(s) links are ever turned into <a href> / <img src>.

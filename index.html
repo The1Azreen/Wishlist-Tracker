@@ -69,8 +69,13 @@
             <div class="toolbar-row">
               <button class="button primary" id="add-btn" title="Add an item (N)">+ Add item</button>
               <input type="search" id="search" placeholder="Search names, series, makers, notes… ( / )" autocomplete="off">
+              <span class="mode-toggle" role="group" aria-label="Page">
+                <button class="button" data-mode="list" aria-pressed="true" title="Everything, grouped the way you choose">★ Wishlist</button>
+                <button class="button" data-mode="releases" aria-pressed="false" title="Upcoming releases, and what came out each year and month">📅 Releases</button>
+              </span>
             </div>
             <div class="toolbar-row cat-tabs" id="cat-tabs" role="tablist" aria-label="Category"></div>
+            <div class="toolbar-row rel-tabs" id="rel-tabs" role="tablist" aria-label="Release" hidden></div>
             <div class="toolbar-row selects">
               <label>Show
                 <select id="f-status">
@@ -89,7 +94,7 @@
                   <option value="">Any</option>
                 </select>
               </label>
-              <label>Group by
+              <label data-list-only>Group by
                 <select id="group">
                   <option value="year">Release year</option>
                   <option value="category">Category</option>
@@ -100,10 +105,10 @@
                   <option value="none">Nothing</option>
                 </select>
               </label>
-              <label>Sort
+              <label data-list-only>Sort
                 <select id="sort">
                   <option value="priority">Priority</option>
-                  <option value="year">Release year</option>
+                  <option value="year">Release date</option>
                   <option value="name">Name</option>
                   <option value="added">Recently added</option>
                   <option value="price">Target price</option>
@@ -132,6 +137,7 @@
 
       <div class="form-grid">
         <label class="wide">Name <input name="name" required placeholder="e.g. Persona 3 FES"></label>
+        <div class="wide dup-warn" id="dup-warn" role="status" hidden></div>
         <label>Series / franchise <input name="series" list="dl-series" placeholder="e.g. Persona"></label>
         <label><span data-label="maker">Publisher</span> <input name="maker" list="dl-maker"></label>
         <label class="wide" title="Who released it on disc / cartridge. Several? Separate them with commas.">Physical release by
@@ -139,7 +145,10 @@
         <label><span data-label="format">Platform</span> <input name="format" list="dl-format"></label>
         <label>Edition / variant <input name="edition" list="dl-edition"></label>
         <label data-field="region"><span data-label="region">Region</span> <input name="region" list="dl-region"></label>
-        <label>Release year <input name="release_year" type="number" min="1950" max="2100" step="1" placeholder="2006"></label>
+        <label title="A day, a month or just a year: 2027-03-14, 2027-03, Mar 2027 or 2027">Release date
+          <input name="release_date" id="release-input" placeholder="2027-03-14 · 2027-03 · 2027"></label>
+        <label title="The last day to order a limited print run (Limited Run Games, Red Art Games…). You get a countdown while it's still Wanted or Hunting.">Preorder closes
+          <input name="preorder_closes" type="date"></label>
 
         <label>Status
           <select name="status" id="status-select"></select>
@@ -159,6 +168,18 @@
         <label>Target price <input name="target_price" type="number" min="0" step="0.01" inputmode="decimal"></label>
         <label>Paid <input name="paid_price" type="number" min="0" step="0.01" inputmode="decimal"></label>
         <label>Currency <input name="currency" list="dl-currency" maxlength="3" class="upper" placeholder="SGD"></label>
+
+        <div class="wide price-log">
+          <div class="pl-head">Prices seen <span class="hint">Log what it goes for, to know a good deal when you see one.</span></div>
+          <ul id="pl-list"></ul>
+          <div class="pl-add">
+            <input type="date" id="pl-date" aria-label="Date seen">
+            <input type="number" id="pl-price" min="0" step="0.01" inputmode="decimal" placeholder="Price" aria-label="Price seen">
+            <input id="pl-where" placeholder="Where: shop, seller, condition…" aria-label="Where it was seen">
+            <button type="button" class="button small" id="pl-add">+ Log price</button>
+          </div>
+          <input type="hidden" name="price_log">
+        </div>
 
         <label class="wide">Where to find it <input name="where" placeholder="Shops, sellers, events, what to watch for…"></label>
         <label class="wide">Link <input name="link" type="url" placeholder="https://… (listing, product page)"></label>
