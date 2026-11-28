@@ -10,7 +10,7 @@ import {
 import { Store } from './store.js';
 import * as google from './google.js';
 import { createBackup } from './backup.js';
-import { markSeeded, seedPlan } from './seed.js';
+import { loadSeed, markSeeded, seedPlan } from './seed.js';
 import {
   MONTH_NAMES, MONTH_SHORT, countdown, fmtRelease, isUpcoming, localToday, outRecently, preorderOpen, preorderWindow, releaseKey,
 } from './releases.js';
@@ -921,10 +921,11 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
-// Adds the queued items in js/seed.js once the list has loaded properly (not from a stale cache,
+// Adds the queued items in js/seed.local.js (see js/seed.js) once the list has loaded properly (not from a stale cache,
 // where the save would fail; they're added next time the Sheet loads).
 async function addSeedItems() {
   if (!['idle', 'saved'].includes(store.status)) return;
+  await loadSeed();
   const { add, fill, all } = seedPlan(store.items);
   const ok = await attempt(async () => {
     if (add.length) await store.addMany(add.map((s) => newItem(s)));

@@ -1,24 +1,32 @@
 // Items added to the wishlist automatically. Each has a fixed id: the app adds it if it isn't on
 // the list yet, then remembers (in this browser) that it did, so deleting it later doesn't bring
-// it back. To queue more, add entries with a new id.
+// it back.
 //
-// To add details to an entry that's already on the list, change it here and raise its `rev`: the
+// The items live in js/seed.local.js, which git ignores, so what you queue never shows up on
+// GitHub. Without that file (for example on GitHub Pages) nothing is queued. Its format:
+//
+//   export const SEED = [
+//     { id: 'seed-some-game', rev: 1, name: 'Some Game', category: 'Game', format: 'PS5',
+//       release_date: '2027-03-14', status: 'Wanted', priority: 'Medium' },
+//   ];
+//
+// To add details to an entry that's already on the list, change it there and raise its `rev`: the
 // app then fills in those fields once, but only where the item's field is still blank, so nothing
 // you've typed is overwritten.
 
 const DONE_KEY = 'wishlist.seeded';
 
-export const SEED = [
-  { id: 'seed-astebreed-ps4', rev: 2, name: 'Astebreed', category: 'Game', format: 'PS4',
-    maker: 'Playism', physical_publisher: 'Limited Run Games', release_year: 2015, status: 'Wanted', priority: 'Medium' },
-  { id: 'seed-othercide-ps4', rev: 2, name: 'Othercide', category: 'Game', format: 'PS4',
-    maker: 'Focus Home Interactive', physical_publisher: 'Limited Run Games', release_year: 2020, status: 'Wanted', priority: 'Medium' },
-  { id: 'seed-pawarumi-switch', rev: 2, name: 'Pawarumi', category: 'Game', format: 'Switch', edition: 'Definitive Edition',
-    maker: 'Manufacture 43', physical_publisher: 'eastasiasoft, Play-Asia (limited edition)', status: 'Wanted', priority: 'Medium' },
-  { id: 'seed-relayer-ps5', rev: 1, name: 'Relayer', category: 'Game', format: 'PS5',
-    maker: 'Clouded Leopard Entertainment', physical_publisher: 'Red Art Games, Kadokawa Games (JP), Clouded Leopard Entertainment (Asia)',
-    release_year: 2022, status: 'Wanted', priority: 'Medium' },
-];
+let SEED = [];
+
+// Loads js/seed.local.js if it's there. Call before seedPlan().
+export async function loadSeed() {
+  try {
+    SEED = (await import('./seed.local.js')).SEED || [];
+  } catch {
+    SEED = [];
+  }
+  return SEED;
+}
 
 const SKIP = new Set(['id', 'rev', 'status', 'priority']); // never forced onto an existing item
 

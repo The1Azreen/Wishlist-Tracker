@@ -86,6 +86,7 @@ Your list is never saved in the repo's tracked files, so it never shows up in co
 | **`backups/` in this folder** | Automatically, whenever the app is running through `run.bat`. The folder is in `.gitignore`. |
 | Your browser's storage | Always, so the page opens instantly. Each address (localhost, GitHub Pages) has its own copy. |
 | Your Downloads folder | When you click **Export JSON** or **Export CSV**. |
+| **`js/seed.local.js`** | Items queued to be added to the list once (see `js/seed.js`). Also in `.gitignore`. |
 
 The automatic local copy (written by [`serve.py`](serve.py)):
 

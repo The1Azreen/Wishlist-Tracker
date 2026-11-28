@@ -1,5 +1,8 @@
 # Your wishlist's automatic local copy (written by serve.py). Personal data: never commit it.
 backups/
 
+# Items you've queued to add to your list (see js/seed.js). Personal: never commit it.
+js/seed.local.js
+
 # Python
 __pycache__/
